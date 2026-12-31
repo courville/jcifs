@@ -18,6 +18,7 @@
 
 package org.codelibs.jcifs.smb1;
 
+import org.codelibs.jcifs.smb.util.SmbUpcase;
 import org.codelibs.jcifs.smb1.util.LogStream;
 
 class SmbTree {
@@ -41,7 +42,7 @@ class SmbTree {
 
     SmbTree(final SmbSession session, final String share, final String service) {
         this.session = session;
-        this.share = share.toUpperCase();
+        this.share = SmbUpcase.toUpperCase(share);
         if (service != null && !service.startsWith("??")) {
             this.service = service;
         }
@@ -50,7 +51,7 @@ class SmbTree {
     }
 
     boolean matches(final String share, final String service) {
-        return this.share.equalsIgnoreCase(share)
+        return SmbUpcase.equalNames(this.share, share)
                 && (service == null || service.startsWith("??") || this.service.equalsIgnoreCase(service));
     }
 

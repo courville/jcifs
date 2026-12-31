@@ -154,6 +154,8 @@ public class BaseConfiguration implements Configuration {
     protected boolean dfsDisabled = false;
     /** Whether a symbolic link the server refuses to follow is resolved by the client */
     protected boolean followSymlinks = false;
+    /** Whether to uppercase a Greek final sigma for NTLM, {@code null} to decide by the server */
+    protected Boolean uppercaseFinalSigma;
     /** DFS cache time-to-live in seconds */
     protected long dfsTTL = 300;
     /** Whether to use strict DFS path resolution */
@@ -202,8 +204,9 @@ public class BaseConfiguration implements Configuration {
      * Maximum buffer size for IO operations.
      *
      * <p>
-     * This bounds a whole message, so it has to leave room for the largest transfer plus its headers: a write of
-     * {@link #maximumTransferSize} bytes encodes to that plus 112.
+     * This is the size of a pooled buffer. The default leaves room for the default largest transfer plus its
+     * headers: a write of {@link #maximumTransferSize} bytes encodes to that plus 112. A larger SMB2 message, which
+     * a raised transfer size allows, uses a temporary buffer.
      * </p>
      */
     protected int maximumBufferSize = 0x101000;
@@ -408,6 +411,11 @@ public class BaseConfiguration implements Configuration {
     @Override
     public boolean isFollowSymlinks() {
         return this.followSymlinks;
+    }
+
+    @Override
+    public Boolean getUppercaseFinalSigma() {
+        return this.uppercaseFinalSigma;
     }
 
     @Override

@@ -41,6 +41,8 @@ public abstract class ServerMessageBlock2Response extends ServerMessageBlock2 im
 
     private byte[] requestSignature;
     private boolean received;
+    /** Set once the caller has stopped waiting, from when the arrays it handed in are its own again. */
+    private volatile boolean abandoned;
     private boolean error;
     private Long expiration;
 
@@ -116,6 +118,28 @@ public abstract class ServerMessageBlock2Response extends ServerMessageBlock2 im
         }
     }
 
+    @Override
+    public final synchronized void abandon() {
+        this.abandoned = true;
+    }
+
+    /**
+     * Copies part of a reply into an array the caller handed in, unless the caller has stopped waiting for it. Shares
+     * the monitor of {@link #abandon()}, so nothing is written once that has returned.
+     *
+     * @param src the reply
+     * @param srcPos where the part starts
+     * @param dst the caller's array
+     * @param dstPos where to put it
+     * @param length how long it is
+     */
+    protected final synchronized void copyToCaller(final byte[] src, final int srcPos, final byte[] dst, final int dstPos,
+            final int length) {
+        if (!this.abandoned) {
+            System.arraycopy(src, srcPos, dst, dstPos, length);
+        }
+    }
+
     /**
      * {@inheritDoc}
      *
@@ -125,6 +149,7 @@ public abstract class ServerMessageBlock2Response extends ServerMessageBlock2 im
     public void reset() {
         super.reset();
         this.received = false;
+        this.abandoned = false;
     }
 
     /**
@@ -142,6 +167,13 @@ public abstract class ServerMessageBlock2Response extends ServerMessageBlock2 im
     }
 
     /**
+     * @return the signature of the request this answers, or null if none was recorded
+     */
+    public byte[] getRequestSignature() {
+        return this.requestSignature;
+    }
+
+    /**
      * Whether the answer to this request has to be signed even when it reports an error a server may otherwise send
      * without a signature.
      */
@@ -150,27 +182,47 @@ public abstract class ServerMessageBlock2Response extends ServerMessageBlock2 im
     }
 
     /**
+     * Whether a server may send a reply with this status without a valid signature: the session is gone, so there is no
+     * key to sign with, or the request failed before the server got as far as signing. Samba's client accepts the same
+     * error statuses.
+     *
+     * @param status
+     *            status of the reply
+     * @param header
+     *            buffer holding the SMB2 header of the reply
+     * @param start
+     *            where that header starts
+     * @param requestSignature
+     *            signature of the request being answered, may be null
+     * @return whether the reply may be unsigned
+     */
+    public static boolean mayBeUnsigned(final int status, final byte[] header, final int start, final byte[] requestSignature) {
+        return switch (status) {
+        // Samba answers with the signed flag set and a signature that does not verify.
+        case STATUS_USER_SESSION_DELETED -> true;
+        // The signature field is then empty, or as the request had it.
+        case NtStatus.NT_STATUS_NETWORK_NAME_DELETED, STATUS_FILE_CLOSED, NtStatus.NT_STATUS_INVALID_PARAMETER -> {
+            final byte[] signature = Arrays.copyOfRange(header, start + SIGNATURE_OFFSET, start + SIGNATURE_OFFSET + 16);
+            yield Arrays.equals(signature, new byte[16]) || Arrays.equals(signature, requestSignature);
+        }
+        default -> false;
+        };
+    }
+
+    /**
      * Whether the server is not expected to have signed this reply. None of the cases accepted here lets a request
-     * succeed. Samba's client accepts the same error statuses.
+     * succeed.
      */
     private boolean isSignatureNotExpected(final byte[] buffer, final int start) {
         if (isInterim()) {
             // MS-SMB2 3.2.5.1.3
             return true;
         }
-        return switch (getStatus()) {
-        // The session is gone, so there is no key to sign with. Samba answers with the signed flag set and a
-        // signature that does not verify.
-        case STATUS_USER_SESSION_DELETED -> true;
-        // A server may report these before it gets as far as signing, leaving the signature field empty or as the
-        // request had it. Only where the reply is decoded as an error: for some IOCTLs INVALID_PARAMETER carries data.
-        case NtStatus.NT_STATUS_NETWORK_NAME_DELETED, STATUS_FILE_CLOSED, NtStatus.NT_STATUS_INVALID_PARAMETER -> {
-            final byte[] signature = Arrays.copyOfRange(buffer, start + SIGNATURE_OFFSET, start + SIGNATURE_OFFSET + 16);
-            yield !isSignatureMandatory() && isErrorResponseStatus()
-                    && (Arrays.equals(signature, new byte[16]) || Arrays.equals(signature, this.requestSignature));
+        if (!mayBeUnsigned(getStatus(), buffer, start, this.requestSignature)) {
+            return false;
         }
-        default -> false;
-        };
+        // Only where the reply is decoded as an error: for some IOCTLs INVALID_PARAMETER carries data.
+        return getStatus() == STATUS_USER_SESSION_DELETED || !isSignatureMandatory() && isErrorResponseStatus();
     }
 
     /**

@@ -18,6 +18,7 @@
 
 package org.codelibs.jcifs.smb.internal.smb1;
 
+import org.codelibs.jcifs.smb.impl.NtStatus;
 import org.codelibs.jcifs.smb.Configuration;
 import org.codelibs.jcifs.smb.RuntimeCIFSException;
 import org.codelibs.jcifs.smb.SmbConstants;
@@ -258,7 +259,10 @@ public abstract class ServerMessageBlock implements CommonServerMessageBlockRequ
     protected int tid = 0xFFFF;
     private boolean useUnicode, forceUnicode, extendedSecurity;
     private volatile boolean received;
+    /** Set once the caller has stopped waiting, from when the arrays it handed in are its own again. */
+    private volatile boolean abandoned;
     private int signSeq;
+    private int receivedLength;
     private boolean verifyFailed;
     /**
      * Path associated with this SMB message.
@@ -982,6 +986,28 @@ public abstract class ServerMessageBlock implements CommonServerMessageBlockRequ
         return this.config;
     }
 
+    @Override
+    public final synchronized void abandon() {
+        this.abandoned = true;
+    }
+
+    /**
+     * Copies part of a reply into an array the caller handed in, unless the caller has stopped waiting for it. Shares
+     * the monitor of {@link #abandon()}, so nothing is written once that has returned.
+     *
+     * @param src the reply
+     * @param srcPos where the part starts
+     * @param dst the caller's array
+     * @param dstPos where to put it
+     * @param length how long it is
+     */
+    protected final synchronized void copyToCaller(final byte[] src, final int srcPos, final byte[] dst, final int dstPos,
+            final int length) {
+        if (!this.abandoned) {
+            System.arraycopy(src, srcPos, dst, dstPos, length);
+        }
+    }
+
     /**
      *
      */
@@ -991,7 +1017,12 @@ public abstract class ServerMessageBlock implements CommonServerMessageBlockRequ
         this.flags2 = 0;
         this.errorCode = 0;
         this.received = false;
-        this.digest = null;
+        this.abandoned = false;
+        // a request that is sent again reuses its response, which must not still carry the last attempt's failure
+        this.isError = false;
+        this.exception = null;
+        // the digest stays: it is set for the reply before the request is sent, which is when this runs
+        this.verifyFailed = false;
         this.uid = 0;
         this.tid = 0xFFFF;
     }
@@ -1022,12 +1053,15 @@ public abstract class ServerMessageBlock implements CommonServerMessageBlockRequ
          * field of the SMB Header SHOULD<226> be set to the SecuritySignature received in the
          * SMB_COM_SESSION_SETUP_ANDX Request (section 2.2.4.53.1).
          */
-        if (this.digest != null && getErrorCode() == 0) {
-            final boolean verify = this.digest.verify(buffer, i, size, 0, this);
-            this.verifyFailed = verify;
-            return !verify;
+        if (this.digest == null) {
+            return true;
         }
-        return true;
+        final boolean failed = this.digest.verify(buffer, i, size, 0, this);
+        // kept from one message of a transaction reply to the next
+        this.verifyFailed |= failed;
+        // A server need not sign an error reply, so only a reply whose data decoding hands on fails here. The transport
+        // fails any other reply that did not verify, unless its status fails the call anyway.
+        return !failed || getErrorCode() != 0 && getErrorCode() != NtStatus.NT_STATUS_BUFFER_OVERFLOW;
     }
 
     /**
@@ -1181,6 +1215,26 @@ public abstract class ServerMessageBlock implements CommonServerMessageBlockRequ
         return this.length;
     }
 
+    /**
+     * Sets how long the received message is, all of which its signature covers. That can be more than is parsed from
+     * it, as where a server declares fewer parameter words than it sends.
+     *
+     * @param receivedLength the length of the message as received, without the transport header
+     */
+    public void setReceivedLength(final int receivedLength) {
+        this.receivedLength = receivedLength;
+    }
+
+    /**
+     * Returns the length the signature of this message is to be checked over.
+     *
+     * @param parsedLength the length parsed from the message
+     * @return the received length, or the parsed one where the received length is not known
+     */
+    final int getSignedLength(final int parsedLength) {
+        return this.receivedLength > 0 ? this.receivedLength : parsedLength;
+    }
+
     @Override
     public int decode(final byte[] buffer, int bufferIndex) throws SMBProtocolDecodingException {
         final int start = this.headerStart = bufferIndex;
@@ -1220,7 +1274,7 @@ public abstract class ServerMessageBlock implements CommonServerMessageBlockRequ
             setRawPayload(payload);
         }
 
-        if (!verifySignature(buffer, 4, len)) {
+        if (!verifySignature(buffer, 4, getSignedLength(len))) {
             throw new SMBProtocolDecodingException("Signature verification failed for " + this.getClass().getName());
         }
 

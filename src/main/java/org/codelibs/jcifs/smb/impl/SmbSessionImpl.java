@@ -606,6 +606,7 @@ final class SmbSessionImpl implements SmbSessionInternal {
                 }
 
                 token = response.getBlob();
+                acceptSuccessWithoutToken(ctx, response.getStatus(), token);
             }
 
             if (ctx.isEstablished()) {
@@ -658,6 +659,13 @@ final class SmbSessionImpl implements SmbSessionInternal {
                 }
                 return (T) (response != null ? response.getNextResponse() : null);
             }
+        }
+    }
+
+    /** A server may report success without returning a security token. */
+    private static void acceptSuccessWithoutToken(final SSPContext ctx, final int status, final byte[] token) {
+        if (status == NtStatus.NT_STATUS_SUCCESS && (token == null || token.length == 0) && ctx instanceof final SpnegoContext spnego) {
+            spnego.acceptWithoutToken();
         }
     }
 
@@ -816,6 +824,7 @@ final class SmbSessionImpl implements SmbSessionInternal {
                     }
 
                     token = response.getBlob();
+                    acceptSuccessWithoutToken(ctx, response.getStatus(), token);
                 }
 
                 if (ex != null) {
@@ -856,6 +865,16 @@ final class SmbSessionImpl implements SmbSessionInternal {
     public void reauthenticate() throws CIFSException {
         try (SmbTransportImpl trans = getTransport()) {
             reauthenticate(trans, this.targetDomain, null, null, Collections.EMPTY_SET);
+        }
+    }
+
+    /**
+     * The reply that completes a login has to have verified. The transport lets one through that did not when its status
+     * asks for more processing, as a reply in the middle of a login may.
+     */
+    private static void checkLoginReplyVerified(final SmbComSessionSetupAndXResponse response) throws SMBSignatureValidationException {
+        if (response.isVerifyFailed()) {
+            throw new SMBSignatureValidationException("Signature verification failed.");
         }
     }
 
@@ -944,6 +963,7 @@ final class SmbSessionImpl implements SmbSessionInternal {
                 if (ex != null) {
                     throw ex;
                 }
+                checkLoginReplyVerified(response);
 
                 setUid(response.getUid());
 
@@ -1096,9 +1116,13 @@ final class SmbSessionImpl implements SmbSessionInternal {
                     }
 
                     token = response.getBlob();
+                    acceptSuccessWithoutToken(ctx, response.getErrorCode(), token);
                 }
 
                 if (ctx.isEstablished()) {
+                    if (response != null) {
+                        checkLoginReplyVerified(response);
+                    }
                     log.debug("Context is established");
                     setNetbiosName(ctx.getNetbiosName());
                     this.sessionKey = ctx.getSigningKey();

@@ -19,6 +19,7 @@
 
 package org.codelibs.jcifs.smb1;
 
+import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -30,6 +31,7 @@ import java.net.Socket;
 import java.util.HashMap;
 import java.util.LinkedList;
 import java.util.ListIterator;
+import java.util.Locale;
 
 import org.codelibs.jcifs.smb1.netbios.Name;
 import org.codelibs.jcifs.smb1.netbios.NbtAddress;
@@ -133,6 +135,13 @@ public class SmbTransport extends Transport implements SmbConstants {
         this.port = port;
         this.localAddr = localAddr;
         this.localPort = localPort;
+    }
+
+    // The session setup, the read and write requests and the frame length all carry these sizes, or counts derived
+    // from them, in 16 bits
+    void limitBufferSizes() {
+        snd_buf_size = Math.min(Math.min(snd_buf_size, server.maxBufferSize), 0xFFFF);
+        rcv_buf_size = Math.min(rcv_buf_size, 0xFFFF);
     }
 
     synchronized SmbSession getSmbSession() {
@@ -320,7 +329,7 @@ public class SmbTransport extends Transport implements SmbConstants {
             if (size < 33 || 4 + size > sbuf.length) {
                 throw new IOException("Invalid payload size: " + size);
             }
-            readn(in, sbuf, 4 + 32, size - 32);
+            readFully(sbuf, 4 + 32, size - 32);
             resp.decode(sbuf, 4);
 
             if (LogStream.level >= 4) {
@@ -407,7 +416,7 @@ public class SmbTransport extends Transport implements SmbConstants {
         if (maxMpxCount < 1) {
             maxMpxCount = 1;
         }
-        snd_buf_size = Math.min(snd_buf_size, server.maxBufferSize);
+        limitBufferSizes();
         capabilities &= server.capabilities;
         if ((server.capabilities & CAP_EXTENDED_SECURITY) == CAP_EXTENDED_SECURITY) {
             capabilities |= CAP_EXTENDED_SECURITY; // & doesn't copy high bit
@@ -548,6 +557,16 @@ public class SmbTransport extends Transport implements SmbConstants {
         }
     }
 
+    /**
+     * Reads exactly the given number of bytes of the message being received. A connection that ends first has not
+     * delivered the message, and what did arrive must not be taken for it.
+     */
+    private void readFully(final byte[] dst, final int off, final int len) throws IOException {
+        if (readn(in, dst, off, len) < len) {
+            throw new EOFException("Connection closed in the middle of a message");
+        }
+    }
+
     @Override
     protected void doRecv(final Response response) throws IOException {
         final ServerMessageBlock resp = (ServerMessageBlock) response;
@@ -565,20 +584,20 @@ public class SmbTransport extends Transport implements SmbConstants {
                 final SmbComReadAndXResponse r = (SmbComReadAndXResponse) resp;
                 int off = HEADER_LENGTH;
                 /* WordCount thru dataOffset always 27 */
-                readn(in, BUF, 4 + off, 27);
+                readFully(BUF, 4 + off, 27);
                 off += 27;
                 resp.decode(BUF, 4);
                 /* EMC can send pad w/o data */
                 final int pad = r.dataOffset - off;
                 if (r.byteCount > 0 && pad > 0 && pad < 4) {
-                    readn(in, BUF, 4 + off, pad);
+                    readFully(BUF, 4 + off, pad);
                 }
 
                 if (r.dataLength > 0) {
-                    readn(in, r.b, r.off, r.dataLength); /* read direct */
+                    readFully(r.b, r.off, r.dataLength); /* read direct */
                 }
             } else {
-                readn(in, BUF, 4 + 32, size - 32);
+                readFully(BUF, 4 + 32, size - 32);
                 resp.decode(BUF, 4);
                 if (resp instanceof SmbComTransactionResponse) {
                     ((SmbComTransactionResponse) resp).nextElement();
@@ -587,10 +606,15 @@ public class SmbTransport extends Transport implements SmbConstants {
 
             /* Verification fails (w/ W2K3 server at least) if status is not 0. This
              * suggests MS doesn't compute the signature (correctly) for error responses
-             * (perhaps for DOS reasons).
+             * (perhaps for DOS reasons). Such a reply is verified all the same, and
+             * checkStatus() fails one that did not verify unless its status fails the
+             * call anyway.
              */
-            if (digest != null && resp.errorCode == 0) {
+            if (digest != null) {
+                // kept from one message of a transaction reply to the next
+                final boolean failedBefore = resp.verifyFailed;
                 digest.verify(BUF, 4, resp);
+                resp.verifyFailed |= failedBefore;
             }
 
             if (LogStream.level >= 4) {
@@ -644,7 +668,10 @@ public class SmbTransport extends Transport implements SmbConstants {
         case 0x80000005: /* STATUS_BUFFER_OVERFLOW */
             break; /* normal for DCERPC named pipes */
         case NtStatus.NT_STATUS_MORE_PROCESSING_REQUIRED:
-            break; /* normal for NTLMSSP */
+            if (req instanceof SmbComSessionSetupAndX) {
+                return; /* normal for NTLMSSP, and the reply carries only a challenge */
+            }
+            break; /* what the DOS error code for more data maps to */
         default:
             throw new SmbException(resp.errorCode, null);
         }
@@ -660,6 +687,9 @@ public class SmbTransport extends Transport implements SmbConstants {
         request.flags2 |= flags2;
         request.useUnicode = useUnicode;
         request.response = response; /* needed by sign */
+        if (response != null) {
+            response.verifyFailed = false; // a response sent again starts over
+        }
         if (request.digest == null) {
             request.digest = digest; /* for sign called in encode */
         }
@@ -813,7 +843,7 @@ public class SmbTransport extends Transport implements SmbConstants {
             dr.ttl = resp.referrals[di].ttl;
             dr.expiration = expiration;
             if (path.equals("")) {
-                dr.server = resp.referrals[di].path.substring(1).toLowerCase();
+                dr.server = resp.referrals[di].path.substring(1).toLowerCase(Locale.ROOT);
             } else {
                 dfsPathSplit(resp.referrals[di].node, arr);
                 dr.server = arr[1];
@@ -855,7 +885,7 @@ public class SmbTransport extends Transport implements SmbConstants {
             dr.ttl = resp.referrals[di].ttl;
             dr.expiration = expiration;
             if (path.equals("")) {
-                dr.server = resp.referrals[di].path.substring(1).toLowerCase();
+                dr.server = resp.referrals[di].path.substring(1).toLowerCase(Locale.ROOT);
             } else {
                 dfsPathSplit(resp.referrals[di].node, arr);
                 dr.server = arr[1];

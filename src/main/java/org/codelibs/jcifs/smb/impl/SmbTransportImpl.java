@@ -63,6 +63,7 @@ import org.codelibs.jcifs.smb.internal.dfs.DfsReferralResponseBuffer;
 import org.codelibs.jcifs.smb.internal.dfs.Referral;
 import org.codelibs.jcifs.smb.internal.smb1.AndXServerMessageBlock;
 import org.codelibs.jcifs.smb.internal.smb1.ServerMessageBlock;
+import org.codelibs.jcifs.smb.internal.smb1.com.SmbComSessionSetupAndX;
 import org.codelibs.jcifs.smb.internal.smb1.com.SmbComBlankResponse;
 import org.codelibs.jcifs.smb.internal.smb1.com.SmbComLockingAndX;
 import org.codelibs.jcifs.smb.internal.smb1.com.SmbComNegotiate;
@@ -72,9 +73,9 @@ import org.codelibs.jcifs.smb.internal.smb1.trans.SmbComTransaction;
 import org.codelibs.jcifs.smb.internal.smb1.trans.SmbComTransactionResponse;
 import org.codelibs.jcifs.smb.internal.smb1.trans2.Trans2GetDfsReferral;
 import org.codelibs.jcifs.smb.internal.smb1.trans2.Trans2GetDfsReferralResponse;
+import org.codelibs.jcifs.smb.internal.smb2.CreditAdjustableRequest;
 import org.codelibs.jcifs.smb.internal.smb2.ServerMessageBlock2;
 import org.codelibs.jcifs.smb.internal.smb2.Smb2TransformHeader;
-import org.codelibs.jcifs.smb.internal.smb2.io.Smb2ReadRequest;
 import org.codelibs.jcifs.smb.internal.util.SMBUtil;
 import org.codelibs.jcifs.smb.internal.smb2.ServerMessageBlock2Request;
 import org.codelibs.jcifs.smb.internal.smb2.ServerMessageBlock2Response;
@@ -168,7 +169,7 @@ class SmbTransportImpl extends Transport implements SmbTransportInternal, SmbCon
 
     // A caller can stop waiting before or during a receive. Track the wire ids independently
     // of the caller's response objects, without retaining its buffers after an interrupt.
-    private record PendingCredit(SMBSigningDigest digest, boolean encrypted) {
+    private record PendingCredit(SMBSigningDigest digest, boolean encrypted, byte[] requestSignature) {
     }
 
     private final Map<Long, PendingCredit> pendingCredits = new ConcurrentHashMap<>();
@@ -662,7 +663,7 @@ class SmbTransportImpl extends Transport implements SmbTransportInternal, SmbCon
             throw new IOException("Invalid payload size: " + size);
         }
         final int hdrSize = this.smb2 ? Smb2Constants.SMB2_HEADER_LENGTH : SMB1_HEADER_LENGTH;
-        readn(this.in, this.sbuf, 4 + hdrSize, size - hdrSize);
+        readFully(this.sbuf, 4 + hdrSize, size - hdrSize);
         log.trace("Read negotiate response");
     }
 
@@ -697,6 +698,9 @@ class SmbTransportImpl extends Transport implements SmbTransportInternal, SmbCon
             negotiatePeek();
 
             r = smb2neg.initResponse(getContext());
+            // MS-SMB2 3.2.5.2: the preauth hash covers the whole reply as received, which a server may make longer than
+            // the structures in it
+            r.setReadSize(Encdec.dec_uint16be(this.sbuf, 2) & 0xFFFF);
             final int respLen = r.decode(this.sbuf, 4);
             r.received();
 
@@ -1115,23 +1119,26 @@ class SmbTransportImpl extends Transport implements SmbTransportInternal, SmbCon
                     // for space there is nothing we can do, callers need to make sure that a single message fits
 
                     try {
-                        // A server can grant fewer credits than one full read needs. With no
-                        // other request in flight, waiting for the full cost can never succeed.
-                        final Smb2ReadRequest read = chain == request && next == null && chain instanceof final Smb2ReadRequest r
-                                && r.getCreditCharge() > 1 && r.isCreditAdjustmentAllowed() ? r : null;
-                        final int required = read == null ? cost : 1;
+                        // A server can grant fewer credits than one full read or write needs, and waiting for
+                        // the full cost then never succeeds. So whenever the full cost is not available, take
+                        // what there is - at least one credit - and shorten the transfer to it. The caller
+                        // carries on with the rest.
+                        final CreditAdjustableRequest adjustable =
+                                chain == request && next == null && chain instanceof final CreditAdjustableRequest c
+                                        && c.getCreditCharge() > 1 && c.isCreditAdjustmentAllowed() ? c : null;
+                        final int required = adjustable == null ? cost : 1;
                         if (params.contains(RequestParam.NO_TIMEOUT)) {
                             this.credits.acquire(required);
                         } else if (!this.credits.tryAcquire(required, getResponseTimeout(chain), TimeUnit.MILLISECONDS)) {
                             throw new SmbException("Failed to acquire credits in time");
                         }
-                        if (read != null) {
+                        if (adjustable != null) {
                             // Reserve any extras without blocking while holding the first credit.
                             int extra = Math.min(cost - 1, this.credits.availablePermits());
                             while (extra > 0 && !this.credits.tryAcquire(extra)) {
                                 extra = Math.min(extra - 1, this.credits.availablePermits());
                             }
-                            read.limitToCredits(1 + extra);
+                            adjustable.limitToCredits(1 + extra);
                         }
                         totalSize += size;
                         // split off first request
@@ -1145,7 +1152,6 @@ class SmbTransportImpl extends Transport implements SmbTransportInternal, SmbCon
                         }
                         break;
                     } catch (final InterruptedException e) {
-                        Thread.currentThread().interrupt();
                         final InterruptedIOException ie = new InterruptedIOException("Interrupted while acquiring credits");
                         ie.initCause(e);
                         throw ie;
@@ -1241,10 +1247,15 @@ class SmbTransportImpl extends Transport implements SmbTransportInternal, SmbCon
             return;
         }
         final int status = Encdec.dec_uint32le(header, 8);
-        if (status == STATUS_USER_SESSION_DELETED || status == STATUS_NETWORK_SESSION_EXPIRED) {
+        if (isSessionLost(status)) {
             return;
         }
         throw new IOException(String.format("Reply 0x%08x to an encrypted request arrived in the clear (%s)", status, response));
+    }
+
+    /** The two statuses a server that no longer knows the session reports, see {@link #checkReplyIsEncrypted}. */
+    private static boolean isSessionLost(final int status) {
+        return status == STATUS_USER_SESSION_DELETED || status == STATUS_NETWORK_SESSION_EXPIRED;
     }
 
     private <T extends CommonServerMessageBlockResponse> T setupResponses(final CommonServerMessageBlockRequest request, T response)
@@ -1519,6 +1530,16 @@ class SmbTransportImpl extends Transport implements SmbTransportInternal, SmbCon
     }
 
     /**
+     * Reads exactly the given number of bytes of the message being received. A connection that ends first has not
+     * delivered the message, and what did arrive must not be taken for it.
+     */
+    private void readFully(final byte[] dst, final int off, final int len) throws IOException {
+        if (readMessageBytes(dst, off, len) < len) {
+            throw new EOFException("Connection closed in the middle of a message");
+        }
+    }
+
+    /**
      * Reads message bytes from the decrypted transform payload when one is being dispatched, otherwise from the
      * socket.
      */
@@ -1633,7 +1654,7 @@ class SmbTransportImpl extends Transport implements SmbTransportInternal, SmbCon
 
             // read and decode first
             System.arraycopy(this.sbuf, 4, buffer, 0, Smb2Constants.SMB2_HEADER_LENGTH);
-            readMessageBytes(buffer, Smb2Constants.SMB2_HEADER_LENGTH, rl - Smb2Constants.SMB2_HEADER_LENGTH);
+            readFully(buffer, Smb2Constants.SMB2_HEADER_LENGTH, rl - Smb2Constants.SMB2_HEADER_LENGTH);
 
             checkReplyIsEncrypted(cur, buffer);
             if (isDispatchingEncrypted()) {
@@ -1662,7 +1683,7 @@ class SmbTransportImpl extends Transport implements SmbTransportInternal, SmbCon
                 }
 
                 // read next header
-                readMessageBytes(buffer, 0, Smb2Constants.SMB2_HEADER_LENGTH);
+                readFully(buffer, 0, Smb2Constants.SMB2_HEADER_LENGTH);
                 nextCommand = Encdec.dec_uint32le(buffer, 20);
 
                 if ((nextCommand != 0 ? nextCommand > maximumBufferSize : size > maximumBufferSize)) {
@@ -1678,7 +1699,7 @@ class SmbTransportImpl extends Transport implements SmbTransportInternal, SmbCon
 
                 checkReplyIsEncrypted(cur, buffer);
                 cur.setReadSize(rl);
-                readMessageBytes(buffer, Smb2Constants.SMB2_HEADER_LENGTH, rl - Smb2Constants.SMB2_HEADER_LENGTH);
+                readFully(buffer, Smb2Constants.SMB2_HEADER_LENGTH, rl - Smb2Constants.SMB2_HEADER_LENGTH);
 
                 len = cur.decode(buffer, 0, true);
                 if (len > rl) {
@@ -1710,27 +1731,25 @@ class SmbTransportImpl extends Transport implements SmbTransportInternal, SmbCon
                 throw new IOException("Invalid payload size: " + size);
             }
             final int errorCode = Encdec.dec_uint32le(buffer, 9) & 0xFFFFFFFF;
+            // the whole message is read before any of it is decoded, so that its signature is checked before anything
+            // of it is used
+            readFully(buffer, 4 + SMB1_HEADER_LENGTH, size - SMB1_HEADER_LENGTH);
+            if (resp instanceof final ServerMessageBlock smb1) {
+                smb1.setReceivedLength(size);
+            }
+            resp.decode(buffer, 4);
+
             if (resp.getCommand() == ServerMessageBlock.SMB_COM_READ_ANDX
                     && (errorCode == 0 || errorCode == NtStatus.NT_STATUS_BUFFER_OVERFLOW)) {
                 // overflow indicator normal for pipe
                 final SmbComReadAndXResponse r = (SmbComReadAndXResponse) resp;
-                int off = SMB1_HEADER_LENGTH;
-                /* WordCount thru dataOffset always 27 */
-                readn(this.in, buffer, 4 + off, 27);
-                off += 27;
-                resp.decode(buffer, 4);
-                /* EMC can send pad w/o data */
-                final int pad = r.getDataOffset() - off;
-                if (r.getByteCount() > 0 && pad > 0 && pad < 4) {
-                    readn(this.in, buffer, 4 + off, pad);
-                }
-
                 if (r.getDataLength() > 0) {
-                    readn(this.in, r.getData(), r.getOffset(), r.getDataLength()); /* read direct */
+                    if (r.getDataOffset() < SMB1_HEADER_LENGTH || r.getDataOffset() + r.getDataLength() > size) {
+                        throw new IOException("Read reply data lies outside the message");
+                    }
+                    // nothing is copied once the caller has stopped waiting, as the array is the caller's again by then
+                    r.copyData(buffer, 4 + r.getDataOffset());
                 }
-            } else {
-                readn(this.in, buffer, 4 + SMB1_HEADER_LENGTH, size - SMB1_HEADER_LENGTH);
-                resp.decode(buffer, 4);
             }
         } finally {
             getContext().getBufferCache().releaseBuffer(buffer);
@@ -1779,7 +1798,9 @@ class SmbTransportImpl extends Transport implements SmbTransportInternal, SmbCon
                 return;
             }
             log.warn("Skipping message {}", key);
-            if (this.smb2 && this.pendingCredits.containsKey(key)) {
+            // Not only when this message id is owed: STATUS_PENDING settles the first command of a compound while the
+            // commands behind it in the final reply are still owed.
+            if (this.smb2 && !this.pendingCredits.isEmpty()) {
                 skipSmb2Reply(size);
             } else {
                 skipMessageBytes(size - headerSize);
@@ -1794,8 +1815,7 @@ class SmbTransportImpl extends Transport implements SmbTransportInternal, SmbCon
     protected void unregisterResponse(final Request request, final Response response) {
         // Transactions do not acquire a permit here. An async request has already
         // returned its credits with STATUS_PENDING.
-        if (request instanceof SmbComTransaction || !(request instanceof CommonServerMessageBlockRequest smb)
-                || smb.isResponseAsync()) {
+        if (request instanceof SmbComTransaction || !(request instanceof CommonServerMessageBlockRequest smb) || smb.isResponseAsync()) {
             super.unregisterResponse(request, response);
             return;
         }
@@ -1806,7 +1826,8 @@ class SmbTransportImpl extends Transport implements SmbTransportInternal, SmbCon
                 this.credits.release(response.getGrantedCredits());
             } else if (!isDisconnected()) {
                 final PendingCredit pending = response instanceof ServerMessageBlock2Response reply
-                        ? new PendingCredit(reply.getDigest(), reply.isEncryptedReplyRequired()) : new PendingCredit(null, false);
+                        ? new PendingCredit(reply.getDigest(), reply.isEncryptedReplyRequired(), reply.getRequestSignature())
+                        : new PendingCredit(null, false, null);
                 this.pendingCredits.put(response.getMid(), pending);
             }
             super.unregisterResponse(request, response);
@@ -1846,15 +1867,19 @@ class SmbTransportImpl extends Transport implements SmbTransportInternal, SmbCon
             final long mid = Encdec.dec_uint64le(this.sbuf, 4 + 24);
             final PendingCredit pending = this.pendingCredits.get(mid);
             final int size = next == 0 ? remaining : next;
-            if (pending != null && pending.encrypted() && !isDispatchingEncrypted()) {
+            final int status = Encdec.dec_uint32le(this.sbuf, 4 + 8);
+            // A discarded reply is held to the same rules as one that is waited for.
+            if (pending != null && pending.encrypted() && !isDispatchingEncrypted() && !isSessionLost(status)) {
                 throw new IOException("Unencrypted reply to an encrypted request");
             }
-            final boolean interim = (this.sbuf[4 + 16] & ServerMessageBlock2.SMB2_FLAGS_ASYNC_COMMAND) != 0
-                    && Encdec.dec_uint32le(this.sbuf, 4 + 8) == NtStatus.NT_STATUS_PENDING;
-            if (pending != null && pending.digest() != null && !isDispatchingEncrypted() && !interim) {
+            final boolean interim =
+                    (this.sbuf[4 + 16] & ServerMessageBlock2.SMB2_FLAGS_ASYNC_COMMAND) != 0 && status == NtStatus.NT_STATUS_PENDING;
+            final var config = getContext().getConfig();
+            if (pending != null && pending.digest() != null && !isDispatchingEncrypted() && !interim
+                    && (config.isRequireSecureNegotiate() || status == NtStatus.NT_STATUS_SUCCESS)
+                    && !ServerMessageBlock2Response.mayBeUnsigned(status, this.sbuf, 4, pending.requestSignature())) {
                 // A discarded signed reply still changes the credit balance. Verify
                 // the complete command, including any compound padding, first.
-                final var config = getContext().getConfig();
                 if (size > Math.max(config.getMaximumBufferSize(), (long) config.getMaximumTransferSize() + 4096)) {
                     throw new IOException("Oversized signed SMB2 reply");
                 }
@@ -2064,7 +2089,10 @@ class SmbTransportImpl extends Transport implements SmbTransportInternal, SmbCon
         case NtStatus.NT_STATUS_BUFFER_OVERFLOW:
             break; /* normal for DCERPC named pipes */
         case NtStatus.NT_STATUS_MORE_PROCESSING_REQUIRED:
-            break; /* normal for NTLMSSP */
+            if (req instanceof SmbComSessionSetupAndX) {
+                return cont; /* normal for NTLMSSP, and the reply carries only a challenge */
+            }
+            break; /* what the DOS error code for more data maps to */
         default:
             if (log.isDebugEnabled()) {
                 log.debug("Error code: 0x" + Hexdump.toHexString(resp.getErrorCode(), 8) + " for " + req.getClass().getSimpleName());
@@ -2072,7 +2100,7 @@ class SmbTransportImpl extends Transport implements SmbTransportInternal, SmbCon
             throw new SmbException(resp.getErrorCode(), null);
         }
         if (resp.isVerifyFailed()) {
-            throw new SmbException("Signature verification failed.");
+            throw new SMBSignatureValidationException("Signature verification failed.");
         }
         return cont;
     }
@@ -2212,6 +2240,29 @@ class SmbTransportImpl extends Transport implements SmbTransportInternal, SmbCon
         return send(request, response, Collections.<RequestParam> emptySet());
     }
 
+    /**
+     * Whether the SMB1 reply to a request signed with the given key is held to its signature. It is where this client
+     * enforces signing by configuration, and where it asks for extended security and either the server requires signing,
+     * or signing is forced for the connection, as for IPC$, and the server offers it. A server that offers none signs
+     * nothing, with signing merely available neither does one, and Samba signs nothing for a session set up without
+     * extended security, even where it requires signing. The reply to the request that first brings the key to the
+     * connection is not held to it either.
+     */
+    private boolean isSmb1ReplySigned(final SMBSigningDigest requestDigest) throws SmbException {
+        if (requestDigest == null || requestDigest != this.digest) {
+            return false;
+        }
+        if (getContext().getConfig().isSigningEnforced()) {
+            return true;
+        }
+        // not by the capabilities: they are in an unauthenticated reply, while what is asked for is this client's doing
+        if ((getContext().getConfig().getFlags2() & SmbConstants.FLAGS2_EXTENDED_SECURITY_NEGOTIATION) == 0) {
+            return false;
+        }
+        final SmbNegotiationResponse nego = getNegotiateResponse();
+        return nego.isSigningRequired() || this.signingEnforced && nego.isSigningEnabled();
+    }
+
     <T extends CommonServerMessageBlockResponse> T send(final CommonServerMessageBlockRequest request, T response,
             final Set<RequestParam> params) throws SmbException {
         ensureConnected(); /* must negotiate before we can test flags2, useUnicode, etc */
@@ -2226,7 +2277,7 @@ class SmbTransportImpl extends Transport implements SmbTransportInternal, SmbCon
 
         if (response != null) {
             request.setResponse(response); /* needed by sign */
-            response.setDigest(request.getDigest());
+            response.setDigest(this.smb2 || isSmb1ReplySigned(request.getDigest()) ? request.getDigest() : null);
         }
 
         try {
@@ -2248,9 +2299,7 @@ class SmbTransportImpl extends Transport implements SmbTransportInternal, SmbCon
         } catch (final SmbException se) {
             throw se;
         } catch (final IOException ioe) {
-            if (this.smb2) {
-                checkSignaturesVerified(request, ioe);
-            }
+            checkSignaturesVerified(request, ioe);
             throw new SmbException(ioe.getMessage(), ioe);
         }
 
@@ -2369,8 +2418,14 @@ class SmbTransportImpl extends Transport implements SmbTransportInternal, SmbCon
                 /*
                  * Receive multiple fragments
                  */
+                boolean failed = false;
                 synchronized (resp) {
                     while (!resp.isReceived() || resp.hasMoreElements()) {
+                        // the receiver has given up on this response, so nothing is left to wait for
+                        if (resp.isError() || resp.getException() != null) {
+                            failed = true;
+                            break;
+                        }
                         if (!params.contains(RequestParam.NO_TIMEOUT)) {
                             resp.wait(timeout);
                             timeout = resp.getExpiration() - System.currentTimeMillis();
@@ -2389,6 +2444,19 @@ class SmbTransportImpl extends Transport implements SmbTransportInternal, SmbCon
                     }
                 }
 
+                if (failed) {
+                    // The receiver says so before it has closed the connection, and a retry must not go out on that
+                    // one. Not while holding the response's monitor, which the receiver takes under the transport's.
+                    final TransportException failure =
+                            new TransportException(this + " error reading response to " + req, resp.getException());
+                    try {
+                        disconnect(true);
+                    } catch (final IOException ioe) {
+                        failure.addSuppressed(ioe);
+                    }
+                    throw failure;
+                }
+
                 if (!resp.isReceived()) {
                     throw new TransportException("Failed to read response");
                 }
@@ -2399,7 +2467,13 @@ class SmbTransportImpl extends Transport implements SmbTransportInternal, SmbCon
                 return response;
             } finally {
                 this.response_map.remove(k);
-                getContext().getBufferCache().releaseBuffer(resp.releaseBuffer());
+                // The receiver looks a response up before it has read all of it, so one that was given up on may still
+                // be written to. Its buffer only goes back to the cache once every fragment has arrived.
+                if (resp.isReceived() && !resp.hasMoreElements()) {
+                    getContext().getBufferCache().releaseBuffer(resp.releaseBuffer());
+                } else {
+                    resp.abandon();
+                }
             }
         } catch (final InterruptedException ie) {
             throw new TransportException(ie);

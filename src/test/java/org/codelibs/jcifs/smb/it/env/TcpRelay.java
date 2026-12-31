@@ -27,6 +27,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
 
 import org.slf4j.Logger;
@@ -67,10 +68,15 @@ public final class TcpRelay implements AutoCloseable {
 
     private volatile boolean closed;
 
+    private final AtomicInteger accepted = new AtomicInteger();
+
     /** Guards {@link #holdingReplies}; pumps carrying server bytes wait on it while replies are held. */
     private final Object replyGate = new Object();
 
     private boolean holdingReplies;
+
+    /** How much of the next data the server sends gets through before replies are held, or 0 for no such split. */
+    private final AtomicInteger leadBytes = new AtomicInteger();
 
     /** Set while the next piece of server data is to be altered on its way through. */
     private final AtomicBoolean corruptNextReply = new AtomicBoolean();
@@ -123,6 +129,13 @@ public final class TcpRelay implements AutoCloseable {
     }
 
     /**
+     * @return how many connections have been made through this relay, so a test can tell whether a client reconnected
+     */
+    public int acceptedConnections() {
+        return this.accepted.get();
+    }
+
+    /**
      * Closes every connection currently relayed, in both directions.
      *
      * <p>
@@ -164,6 +177,16 @@ public final class TcpRelay implements AutoCloseable {
     }
 
     /**
+     * Passes on the first bytes of the next data the server sends and then holds replies, so that the client is left
+     * part way through reading one until {@link #releaseReplies()}.
+     *
+     * @param bytes how many bytes to let through, counting the 4 byte session header
+     */
+    public void holdRepliesAfter(final int bytes) {
+        this.leadBytes.set(bytes);
+    }
+
+    /**
      * Flips one bit in the last byte of the next data the server sends, leaving its length as it was. To the client
      * that is a reply that is well formed but is not the one the server signed. An interim reply on its own is
      * passed over: it carries no signature, so altering it changes nothing a client could check.
@@ -198,6 +221,7 @@ public final class TcpRelay implements AutoCloseable {
             try {
                 client = this.listener.accept();
                 server = new Socket(this.targetHost, this.targetPort);
+                this.accepted.incrementAndGet();
                 this.relayed.add(client);
                 this.relayed.add(server);
                 pump(client, server, false);
@@ -229,13 +253,24 @@ public final class TcpRelay implements AutoCloseable {
                 }
                 int read;
                 while ((read = in.read(buffer)) != -1) {
+                    int sent = 0;
                     if (carriesReplies) {
                         awaitReplyRelease();
                         if (!isLoneInterimReply(buffer, read) && this.corruptNextReply.compareAndSet(true, false)) {
                             buffer[read - 1] ^= 1;
                         }
+                        // an interim reply only announces the one to be split
+                        final int lead = isLoneInterimReply(buffer, read) ? 0 : this.leadBytes.getAndSet(0);
+                        if (lead > 0 && lead < read) {
+                            // held before the client can see anything, so that a release cannot come first
+                            holdReplies();
+                            out.write(buffer, 0, lead);
+                            out.flush();
+                            sent = lead;
+                            awaitReplyRelease();
+                        }
                     }
-                    out.write(buffer, 0, read);
+                    out.write(buffer, sent, read - sent);
                     out.flush();
                 }
             } catch (final IOException e) {
@@ -252,7 +287,7 @@ public final class TcpRelay implements AutoCloseable {
     }
 
     private void pumpMessages(final DataInputStream in, final OutputStream out, final boolean carriesReplies,
-            final BiConsumer<Boolean, byte[]> messages) throws IOException {
+            final BiConsumer<Boolean, byte[]> messages) throws IOException, InterruptedException {
         while (true) {
             final int header;
             try {
@@ -269,6 +304,9 @@ public final class TcpRelay implements AutoCloseable {
             framed[2] = (byte) (header >>> 8);
             framed[3] = (byte) header;
             System.arraycopy(message, 0, framed, 4, message.length);
+            if (carriesReplies) {
+                awaitReplyRelease();
+            }
             out.write(framed);
             out.flush();
         }

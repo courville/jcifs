@@ -285,6 +285,8 @@ public class SmbRandomAccessFile implements SmbRandomAccess {
                         log.debug("Reached end of file", e);
                         n = -1;
                     }
+                    // the transport may have shortened the request to fit the credit window
+                    r = request.getReadLength();
                 } else {
                     final SmbComReadAndX request = new SmbComReadAndX(th.getConfig(), fh.getFid(), this.fp, r, null);
                     if (this.largeReadX) {
@@ -368,6 +370,7 @@ public class SmbRandomAccessFile implements SmbRandomAccess {
                 if (th.isSMB2()) {
                     final Smb2WriteRequest request = new Smb2WriteRequest(th.getConfig(), fh.getFileId());
                     request.setOffset(this.fp);
+                    request.setAllowCreditAdjustment(this.file.getType() == SmbConstants.TYPE_FILESYSTEM);
                     request.setRemainingBytes(len - w);
                     request.setData(b, off, w);
                     final Smb2WriteResponse resp = th.send(request, RequestParam.NO_RETRY);
@@ -457,57 +460,43 @@ public class SmbRandomAccessFile implements SmbRandomAccess {
 
     @Override
     public final short readShort() throws SmbException {
-        if (read(this.tmp, 0, 2) < 0) {
-            throw new SmbEndOfFileException();
-        }
+        readFully(this.tmp, 0, 2);
         return Encdec.dec_uint16be(this.tmp, 0);
     }
 
     @Override
     public final int readUnsignedShort() throws SmbException {
-        if (read(this.tmp, 0, 2) < 0) {
-            throw new SmbEndOfFileException();
-        }
+        readFully(this.tmp, 0, 2);
         return Encdec.dec_uint16be(this.tmp, 0) & 0xFFFF;
     }
 
     @Override
     public final char readChar() throws SmbException {
-        if (read(this.tmp, 0, 2) < 0) {
-            throw new SmbEndOfFileException();
-        }
+        readFully(this.tmp, 0, 2);
         return (char) Encdec.dec_uint16be(this.tmp, 0);
     }
 
     @Override
     public final int readInt() throws SmbException {
-        if (read(this.tmp, 0, 4) < 0) {
-            throw new SmbEndOfFileException();
-        }
+        readFully(this.tmp, 0, 4);
         return Encdec.dec_uint32be(this.tmp, 0);
     }
 
     @Override
     public final long readLong() throws SmbException {
-        if (read(this.tmp, 0, 8) < 0) {
-            throw new SmbEndOfFileException();
-        }
+        readFully(this.tmp, 0, 8);
         return Encdec.dec_uint64be(this.tmp, 0);
     }
 
     @Override
     public final float readFloat() throws SmbException {
-        if (read(this.tmp, 0, 4) < 0) {
-            throw new SmbEndOfFileException();
-        }
+        readFully(this.tmp, 0, 4);
         return Encdec.dec_floatbe(this.tmp, 0);
     }
 
     @Override
     public final double readDouble() throws SmbException {
-        if (read(this.tmp, 0, 8) < 0) {
-            throw new SmbEndOfFileException();
-        }
+        readFully(this.tmp, 0, 8);
         return Encdec.dec_doublebe(this.tmp, 0);
     }
 
@@ -547,7 +536,7 @@ public class SmbRandomAccessFile implements SmbRandomAccess {
     public final String readUTF() throws SmbException {
         final int size = readUnsignedShort();
         final byte[] b = new byte[size];
-        read(b, 0, size);
+        readFully(b, 0, size);
         try {
             return Encdec.dec_utf8(b, 0, size);
         } catch (final IOException ioe) {
@@ -632,7 +621,10 @@ public class SmbRandomAccessFile implements SmbRandomAccess {
 
         for (int i = 0; i < len; i++) {
             ch = str.charAt(i);
-            size += ch > 0x07F ? ch > 0x7FF ? 3 : 2 : 1;
+            size += ch >= 0x0001 && ch <= 0x007F ? 1 : ch > 0x07FF ? 3 : 2;
+        }
+        if (size > 0xFFFF) {
+            throw new SmbException("String too long for writeUTF: " + size + " bytes");
         }
         dst = new byte[size];
         writeShort(size);

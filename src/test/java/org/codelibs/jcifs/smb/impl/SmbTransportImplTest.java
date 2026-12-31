@@ -1,5 +1,25 @@
 package org.codelibs.jcifs.smb.impl;
 
+import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.codelibs.jcifs.smb.internal.smb1.com.SmbComNTCreateAndXResponse;
+import org.codelibs.jcifs.smb.util.transport.TransportException;
+import org.codelibs.jcifs.smb.internal.smb1.trans2.Trans2FindFirst2Response;
+import org.codelibs.jcifs.smb.internal.smb1.trans2.Trans2FindFirst2;
+import org.codelibs.jcifs.smb.internal.CommonServerMessageBlock;
+import org.codelibs.jcifs.smb.context.BaseContext;
+import org.codelibs.jcifs.smb.config.PropertyConfiguration;
+import java.util.Set;
+import java.util.Properties;
+import java.util.EnumSet;
+import java.lang.reflect.Method;
+import java.lang.reflect.InvocationTargetException;
+import java.io.IOException;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.ArgumentMatchers.any;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -10,14 +30,18 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.EOFException;
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.net.Socket;
+import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicLong;
 
 import org.codelibs.jcifs.smb.Address;
@@ -32,6 +56,9 @@ import org.codelibs.jcifs.smb.internal.SMBSigningDigest;
 import org.codelibs.jcifs.smb.internal.SmbNegotiationResponse;
 import org.codelibs.jcifs.smb.internal.smb1.com.ServerData;
 import org.codelibs.jcifs.smb.internal.smb1.com.SmbComNegotiateResponse;
+import org.codelibs.jcifs.smb.internal.smb1.SMB1SigningDigest;
+import org.codelibs.jcifs.smb.internal.smb1.com.SmbComReadAndX;
+import org.codelibs.jcifs.smb.internal.smb1.com.SmbComReadAndXResponse;
 import org.codelibs.jcifs.smb.internal.smb2.Smb2Constants;
 import org.codelibs.jcifs.smb.internal.smb2.Smb2EncryptionContext;
 import org.codelibs.jcifs.smb.internal.smb2.io.Smb2ReadResponse;
@@ -46,6 +73,9 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.mockito.junit.jupiter.MockitoSettings;
@@ -113,6 +143,39 @@ class SmbTransportImplTest {
             }
         }
         throw new NoSuchFieldException(name);
+    }
+
+    @ParameterizedTest(name = "end of stream={0}")
+    @ValueSource(booleans = { true, false })
+    @DisplayName("a transaction the receiver gave up on closes the connection before it fails")
+    void failedTransactionClosesTheConnectionFirst(final boolean endOfStream) throws Exception {
+        final CIFSContext context = new BaseContext(new PropertyConfiguration(new Properties()));
+        final SmbTransportImpl spied = spy(new SmbTransportImpl(context, address, 445, null, 0, false));
+        final Trans2FindFirst2 request = new Trans2FindFirst2(context.getConfig(), "\\", "*", 0x16, 200, 4096);
+        // normally taken from the negotiation; without it the request would be split into fragments
+        request.setMaxBufferSize(context.getConfig().getMaximumBufferSize());
+        final Trans2FindFirst2Response response = new Trans2FindFirst2Response(context.getConfig());
+        // the receiver marks the response while the transport still looks connected
+        doAnswer(invocation -> {
+            if (endOfStream) {
+                response.error();
+            } else {
+                response.exception(new IOException("bad reply"));
+            }
+            return null;
+        }).when(spied).doSend0(any());
+        doReturn(true).when(spied).disconnect(true);
+
+        final Method send = SmbTransportImpl.class.getDeclaredMethod("sendComTransaction", CommonServerMessageBlockRequest.class,
+                CommonServerMessageBlock.class, Set.class);
+        send.setAccessible(true);
+        final InvocationTargetException thrown = assertThrows(InvocationTargetException.class,
+                () -> send.invoke(spied, request, response, EnumSet.noneOf(RequestParam.class)));
+
+        assertInstanceOf(TransportException.class, thrown.getCause());
+        verify(spied).disconnect(true);
+        // whatever the receiver still has of it must not be written into an array of the caller
+        assertEquals(Boolean.TRUE, getField(response, "abandoned"));
     }
 
     @Test
@@ -541,5 +604,159 @@ class SmbTransportImplTest {
         assertEquals(size, response.getDataLength());
         assertEquals(42, read[size - 1]);
         assertEquals(cfg.getMaximumBufferSize(), ctx.getBufferCache().getBuffer().length);
+    }
+
+    @Test
+    @DisplayName("an SMB2 reply the connection ends in the middle of is not taken for the whole of it")
+    void cutOffSmb2ReplyIsAnError() throws Exception {
+        setField(transport, "negotiated", mock(SmbNegotiationResponse.class));
+        when(cfg.getMaximumBufferSize()).thenReturn(0x10000);
+        when(ctx.getBufferCache()).thenReturn(new BufferCacheImpl(1, 0x10000));
+        setField(transport, "smb2", true);
+        final byte[] frame = new byte[4 + Smb2ReadResponse.OVERHEAD + 100];
+        Encdec.enc_uint32be(frame.length - 4, frame, 0);
+        frame[4] = (byte) 0xFE;
+        frame[5] = 'S';
+        frame[6] = 'M';
+        frame[7] = 'B';
+        SMBUtil.writeInt2(64, frame, 8);
+        SMBUtil.writeInt2(8, frame, 16);
+        SMBUtil.writeInt4(1, frame, 20);
+        SMBUtil.writeInt2(17, frame, 68);
+        frame[70] = Smb2ReadResponse.OVERHEAD;
+        SMBUtil.writeInt4(100, frame, 72);
+        setField(transport, "in", new ByteArrayInputStream(Arrays.copyOf(frame, frame.length - 50)));
+        final Smb2ReadResponse response = new Smb2ReadResponse(cfg, new byte[100], 0);
+        assertEquals(0L, transport.peekKey());
+
+        assertThrows(EOFException.class, () -> transport.doRecv(response));
+    }
+
+    @Test
+    @DisplayName("an SMB1 read the connection ends in the middle of is not reported as read")
+    void cutOffSmb1ReadIsAnError() throws Exception {
+        setField(transport, "negotiated", mock(SmbNegotiationResponse.class));
+        when(cfg.getMaximumBufferSize()).thenReturn(0x10000);
+        when(ctx.getBufferCache()).thenReturn(new BufferCacheImpl(1, 0x10000));
+        final byte[] frame = smb1ReadReply(100);
+        setField(transport, "in", new ByteArrayInputStream(Arrays.copyOf(frame, frame.length - 50)));
+        final byte[] read = new byte[100];
+        final SmbComReadAndXResponse response = new SmbComReadAndXResponse(cfg, read, 0);
+        response.setCommand(frame[8]);
+        transport.peekKey();
+
+        assertThrows(EOFException.class, () -> transport.doRecv(response));
+        assertArrayEquals(new byte[100], read);
+    }
+
+    @Test
+    @DisplayName("the signature of an SMB1 reply covers the whole message, also what its word count leaves out")
+    void signatureCoversWhatTheWordCountLeavesOut() throws Exception {
+        setField(transport, "negotiated", mock(SmbNegotiationResponse.class));
+        when(cfg.getMaximumBufferSize()).thenReturn(0x10000);
+        when(ctx.getBufferCache()).thenReturn(new BufferCacheImpl(1, 0x10000));
+        // as Windows answers a request for the extended reply: 42 words declared, 50 sent
+        final byte[] frame = new byte[4 + SmbConstants.SMB1_HEADER_LENGTH + 1 + 100 + 2];
+        Encdec.enc_uint32be(frame.length - 4, frame, 0);
+        frame[4] = (byte) 0xFF;
+        frame[5] = 'S';
+        frame[6] = 'M';
+        frame[7] = 'B';
+        frame[8] = (byte) 0xA2;
+        final int words = 4 + SmbConstants.SMB1_HEADER_LENGTH;
+        frame[words] = 42;
+        frame[words + 1] = (byte) 0xFF;
+        // a byte mode pipe, for which the parser does not make up for the words left out
+        frame[words + 1 + 63] = 1;
+        final byte[] key = new byte[16];
+        new SMB1SigningDigest(key, false, 0).sign(frame, 4, frame.length - 4, new SmbComReadAndX(cfg), null);
+        setField(transport, "in", new ByteArrayInputStream(frame));
+        final SmbComNTCreateAndXResponse response = new SmbComNTCreateAndXResponse(cfg);
+        response.setCommand(frame[8]);
+        response.setExtended(true);
+        response.setDigest(new SMB1SigningDigest(key));
+        transport.peekKey();
+
+        transport.doRecv(response);
+
+        assertEquals(1, response.getFileType());
+    }
+
+    /** A successful READ_ANDX reply with its session header, carrying the given number of bytes. */
+    private static byte[] smb1ReadReply(final int length) {
+        return smb1ReadReply(length, 0);
+    }
+
+    private static byte[] smb1ReadReply(final int length, final int errorCode) {
+        final int data = SmbConstants.SMB1_HEADER_LENGTH + 27;
+        final byte[] frame = new byte[4 + data + length];
+        Encdec.enc_uint32be(frame.length - 4, frame, 0);
+        frame[4] = (byte) 0xFF;
+        frame[5] = 'S';
+        frame[6] = 'M';
+        frame[7] = 'B';
+        frame[8] = 0x2E;
+        SMBUtil.writeInt4(errorCode, frame, 9);
+        frame[36] = 12; // word count
+        frame[37] = (byte) 0xFF; // no further command
+        SMBUtil.writeInt2(length, frame, 47);
+        SMBUtil.writeInt2(data, frame, 49);
+        SMBUtil.writeInt2(length, frame, 61); // byte count
+        return frame;
+    }
+
+    @ParameterizedTest(name = "error code {0}")
+    @ValueSource(ints = { NtStatus.NT_STATUS_MORE_PROCESSING_REQUIRED, 0x00EA0001 })
+    @DisplayName("an SMB1 status that is carried on from does not get a reply past the signature check")
+    void anUnverifiedSmb1ReplyWithAContinuingStatusFails(final int errorCode) throws Exception {
+        final SmbComReadAndXResponse response = new SmbComReadAndXResponse(cfg, new byte[4], 0);
+        final SMB1SigningDigest digest = mock(SMB1SigningDigest.class);
+        when(digest.verify(any(), anyInt(), anyInt(), anyInt(), any())).thenReturn(true);
+        response.setDigest(digest);
+        response.decode(smb1ReadReply(0, errorCode), 4);
+
+        assertThrows(SMBSignatureValidationException.class, () -> transport.checkStatus(new SmbComReadAndX(cfg), response));
+    }
+
+    @Test
+    @DisplayName("one SMB1 message of a reply that did not verify is not made good by the next")
+    void anUnverifiedMessageOfAReplyStaysSo() throws Exception {
+        final SmbComReadAndXResponse response = new SmbComReadAndXResponse(cfg, new byte[4], 0);
+        final SMB1SigningDigest digest = mock(SMB1SigningDigest.class);
+        when(digest.verify(any(), anyInt(), anyInt(), anyInt(), any())).thenReturn(true, false);
+        response.setDigest(digest);
+        final byte[] reply = smb1ReadReply(0, NtStatus.NT_STATUS_MORE_PROCESSING_REQUIRED);
+        response.decode(reply, 4);
+        response.decode(reply, 4);
+
+        assertTrue(response.isVerifyFailed());
+    }
+
+    @ParameterizedTest(name = "client enforces: {0}, extended security: {1}, forced: {2}, server requires: {3}, offers: {4}")
+    @CsvSource({ "true, false, true, true, true, true", "false, true, false, true, true, true", "false, false, false, true, true, false",
+            "false, true, false, false, true, false", "false, true, true, false, true, true", "false, true, true, false, false, false",
+            "true, true, true, false, false, true" })
+    @DisplayName("when an SMB1 reply is held to its signature")
+    void whenAnSmb1ReplyIsHeldToItsSignature(final boolean clientEnforces, final boolean offersExtendedSecurity, final boolean forced,
+            final boolean serverRequires, final boolean serverOffers, final boolean checked) throws Exception {
+        final SmbNegotiationResponse negotiated = mock(SmbNegotiationResponse.class);
+        when(negotiated.isSigningRequired()).thenReturn(serverRequires);
+        when(negotiated.isSigningEnabled()).thenReturn(serverOffers);
+        // as an altered negotiate reply would have it: this does not turn the check off
+        when(negotiated.haveCapabilitiy(SmbConstants.CAP_EXTENDED_SECURITY)).thenReturn(false);
+        when(cfg.isSigningEnforced()).thenReturn(clientEnforces);
+        when(cfg.getFlags2()).thenReturn(offersExtendedSecurity ? SmbConstants.FLAGS2_EXTENDED_SECURITY_NEGOTIATION : 0);
+        setField(transport, "negotiated", negotiated);
+        // connected, so that asking about the negotiation does not try to connect
+        setField(transport, "state", 2);
+        // as for IPC$, or by the configuration
+        setField(transport, "signingEnforced", forced);
+        final SMB1SigningDigest digest = mock(SMB1SigningDigest.class);
+        setField(transport, "digest", digest);
+
+        final Method method = SmbTransportImpl.class.getDeclaredMethod("isSmb1ReplySigned", SMBSigningDigest.class);
+        method.setAccessible(true);
+
+        assertEquals(checked, method.invoke(transport, digest));
     }
 }

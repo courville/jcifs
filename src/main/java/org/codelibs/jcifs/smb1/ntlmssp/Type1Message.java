@@ -22,6 +22,7 @@ package org.codelibs.jcifs.smb1.ntlmssp;
 import java.io.IOException;
 import java.net.UnknownHostException;
 
+import org.codelibs.jcifs.smb.util.SmbUpcase;
 import org.codelibs.jcifs.smb1.Config;
 import org.codelibs.jcifs.smb1.netbios.NbtAddress;
 
@@ -132,7 +133,7 @@ public class Type1Message extends NtlmMessage {
             if (suppliedDomain != null && suppliedDomain.length() != 0) {
                 hostInfo = true;
                 flags |= NTLMSSP_NEGOTIATE_OEM_DOMAIN_SUPPLIED;
-                domain = suppliedDomain.toUpperCase().getBytes(getOEMEncoding());
+                domain = SmbUpcase.toUpperCase(suppliedDomain).getBytes(getOEMEncoding());
             } else {
                 flags &= NTLMSSP_NEGOTIATE_OEM_DOMAIN_SUPPLIED ^ 0xffffffff;
             }
@@ -140,7 +141,7 @@ public class Type1Message extends NtlmMessage {
             if (suppliedWorkstation != null && suppliedWorkstation.length() != 0) {
                 hostInfo = true;
                 flags |= NTLMSSP_NEGOTIATE_OEM_WORKSTATION_SUPPLIED;
-                workstation = suppliedWorkstation.toUpperCase().getBytes(getOEMEncoding());
+                workstation = SmbUpcase.toUpperCase(suppliedWorkstation).getBytes(getOEMEncoding());
             } else {
                 flags &= NTLMSSP_NEGOTIATE_OEM_WORKSTATION_SUPPLIED ^ 0xffffffff;
             }

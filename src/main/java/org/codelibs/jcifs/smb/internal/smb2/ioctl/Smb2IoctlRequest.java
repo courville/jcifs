@@ -128,7 +128,9 @@ public class Smb2IoctlRequest extends ServerMessageBlock2Request<Smb2IoctlRespon
         super(config, SMB2_IOCTL);
         this.controlCode = controlCode;
         this.fileId = fileId;
-        this.maxOutputResponse = config.getTransactionBufferSize() & ~0x7;
+        // Charged one credit. Over SMB 2.0.2 Windows refuses a copy-chunk request that asks for 65536, so stay at
+        // the default, which leaves room for the input.
+        this.maxOutputResponse = Math.min(config.getTransactionBufferSize(), 0xFFFF - 512) & ~0x7;
         this.outputBuffer = null;
     }
 

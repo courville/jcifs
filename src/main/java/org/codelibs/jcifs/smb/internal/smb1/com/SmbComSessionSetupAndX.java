@@ -28,6 +28,7 @@ import org.codelibs.jcifs.smb.impl.SmbException;
 import org.codelibs.jcifs.smb.internal.smb1.AndXServerMessageBlock;
 import org.codelibs.jcifs.smb.internal.smb1.ServerMessageBlock;
 import org.codelibs.jcifs.smb.internal.util.SMBUtil;
+import org.codelibs.jcifs.smb.util.SmbUpcase;
 
 /**
  * SMB1 Session Setup AndX request message.
@@ -67,9 +68,9 @@ public class SmbComSessionSetupAndX extends AndXServerMessageBlock {
                     if (a.isGuest()) {
                         this.accountName = a.getUsername();
                         if (this.isUseUnicode()) {
-                            this.accountName = this.accountName.toUpperCase();
+                            this.accountName = SmbUpcase.toUpperCase(this.accountName);
                         }
-                        this.primaryDomain = a.getUserDomain() != null ? a.getUserDomain().toUpperCase() : "?";
+                        this.primaryDomain = a.getUserDomain() != null ? SmbUpcase.toUpperCase(a.getUserDomain()) : "?";
                     } else {
                         this.accountName = "";
                         this.primaryDomain = "";
@@ -83,9 +84,9 @@ public class SmbComSessionSetupAndX extends AndXServerMessageBlock {
                     }
                     this.accountName = a.getUsername();
                     if (this.isUseUnicode()) {
-                        this.accountName = this.accountName.toUpperCase();
+                        this.accountName = SmbUpcase.toUpperCase(this.accountName);
                     }
-                    this.primaryDomain = a.getUserDomain() != null ? a.getUserDomain().toUpperCase() : "?";
+                    this.primaryDomain = a.getUserDomain() != null ? SmbUpcase.toUpperCase(a.getUserDomain()) : "?";
                     if (server.encryptedPasswords) {
                         this.lmHash = a.getAnsiHash(tc, server.encryptionKey);
                         this.ntHash = a.getUnicodeHash(tc, server.encryptionKey);
@@ -121,9 +122,9 @@ public class SmbComSessionSetupAndX extends AndXServerMessageBlock {
             if (!a.isAnonymous()) {
                 this.accountName = a.getUsername();
                 if (this.isUseUnicode()) {
-                    this.accountName = this.accountName.toUpperCase();
+                    this.accountName = SmbUpcase.toUpperCase(this.accountName);
                 }
-                this.primaryDomain = a.getUserDomain() != null ? a.getUserDomain().toUpperCase() : "?";
+                this.primaryDomain = a.getUserDomain() != null ? SmbUpcase.toUpperCase(a.getUserDomain()) : "?";
             } else {
                 this.accountName = "";
                 this.primaryDomain = "";

@@ -1,5 +1,9 @@
 package org.codelibs.jcifs.smb1;
 
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import org.junit.jupiter.api.DisplayName;
+import java.io.ByteArrayOutputStream;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -10,13 +14,18 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.net.MalformedURLException;
 import java.net.UnknownHostException;
+import java.util.Arrays;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.mockito.ArgumentCaptor;
 import org.mockito.invocation.InvocationOnMock;
 import org.mockito.stubbing.Answer;
 
@@ -146,6 +155,22 @@ class SmbRandomAccessFileTest {
         assertEquals(10, smbRandomAccessFile.getFilePointer());
     }
 
+    @ParameterizedTest
+    @CsvSource({ "1048576, 65465", "4096, 4026" })
+    void testReadCountFitsTheProtocolFields(int receiveBufferSize, int expectedCount) throws Exception {
+        smbTransport.rcv_buf_size = receiveBufferSize;
+        SmbRandomAccessFile file = new SmbRandomAccessFile(smbFile, "r");
+        // The mock answers nothing, so the first request comes back as end of file
+        file.read(new byte[0x10000]);
+
+        ArgumentCaptor<SmbComReadAndX> request = ArgumentCaptor.forClass(SmbComReadAndX.class);
+        verify(smbFile).send(request.capture(), any(SmbComReadAndXResponse.class));
+        byte[] parameters = new byte[32];
+        request.getValue().writeParameterWordsWireFormat(parameters, 0);
+        // MaxCount follows the FID and the 32-bit offset
+        assertEquals(expectedCount, ServerMessageBlock.readInt2(parameters, 6));
+    }
+
     @Test
     void testWriteByte() throws SmbException {
         // Mock the write operation
@@ -250,8 +275,103 @@ class SmbRandomAccessFileTest {
 
         smbRandomAccessFile.readFully(buffer);
         assertArrayEquals(new byte[] { 10, 20, 30, 40, 50 }, buffer);
-        // Note: There appears to be a bug in the implementation where readFully
-        // incorrectly updates the file pointer twice
-        assertEquals(10, smbRandomAccessFile.getFilePointer());
+        assertEquals(5, smbRandomAccessFile.getFilePointer());
+    }
+
+    // Answers each request from the offset it names, at most chunk bytes a time, as a server answering short does
+    private void serve(byte[] content, int chunk) throws SmbException {
+        doAnswer(invocation -> {
+            byte[] parameters = new byte[32];
+            invocation.<SmbComReadAndX> getArgument(0).writeParameterWordsWireFormat(parameters, 0);
+            int offset = ServerMessageBlock.readInt4(parameters, 2);
+            int count = ServerMessageBlock.readInt2(parameters, 6);
+            SmbComReadAndXResponse response = invocation.getArgument(1);
+            response.dataLength = Math.max(0, Math.min(Math.min(chunk, count), content.length - offset));
+            System.arraycopy(content, Math.min(offset, content.length), response.b, response.off, response.dataLength);
+            return null;
+        }).when(smbFile).send(any(SmbComReadAndX.class), any(SmbComReadAndXResponse.class));
+    }
+
+    private <T> T fromStart(Reader<T> reader) throws SmbException {
+        smbRandomAccessFile.seek(0);
+        return reader.read();
+    }
+
+    private interface Reader<T> {
+        T read() throws SmbException;
+    }
+
+    @Test
+    void testTypedReadersCollectShortReads() throws SmbException {
+        serve(new byte[] { 1, 2, 3, 4, 5, 6, 7, 8 }, 1);
+
+        assertEquals((short) 0x0102, fromStart(smbRandomAccessFile::readShort));
+        assertEquals(0x0102, fromStart(smbRandomAccessFile::readUnsignedShort));
+        assertEquals((char) 0x0102, fromStart(smbRandomAccessFile::readChar));
+        assertEquals(0x01020304, fromStart(smbRandomAccessFile::readInt));
+        assertEquals(0x0102030405060708L, fromStart(smbRandomAccessFile::readLong));
+        assertEquals(Float.intBitsToFloat(0x01020304), fromStart(smbRandomAccessFile::readFloat));
+        assertEquals(Double.longBitsToDouble(0x0102030405060708L), fromStart(smbRandomAccessFile::readDouble));
+
+        serve(new byte[] { 0, 3, 'a', 'b', 'c' }, 1);
+        assertEquals("abc", fromStart(smbRandomAccessFile::readUTF));
+    }
+
+    @Test
+    void testTypedReadersThrowWhenTheFileEndsInsideTheValue() throws SmbException {
+        serve(new byte[] { 1 }, 8);
+
+        assertThrows(SmbException.class, () -> fromStart(smbRandomAccessFile::readShort));
+        assertThrows(SmbException.class, () -> fromStart(smbRandomAccessFile::readUnsignedShort));
+        assertThrows(SmbException.class, () -> fromStart(smbRandomAccessFile::readChar));
+        assertThrows(SmbException.class, () -> fromStart(smbRandomAccessFile::readInt));
+        assertThrows(SmbException.class, () -> fromStart(smbRandomAccessFile::readLong));
+        assertThrows(SmbException.class, () -> fromStart(smbRandomAccessFile::readFloat));
+        assertThrows(SmbException.class, () -> fromStart(smbRandomAccessFile::readDouble));
+
+        serve(new byte[] { 0, 10, 'a', 'b', 'c' }, 8);
+        assertThrows(SmbException.class, () -> fromStart(smbRandomAccessFile::readUTF));
+    }
+
+    @Test
+    void testReadFullyContinuesWhereAShortReadStopped() throws SmbException {
+        byte[] content = new byte[32];
+        for (int i = 0; i < content.length; i++) {
+            content[i] = (byte) i;
+        }
+
+        serve(content, 3);
+
+        byte[] buffer = new byte[10];
+        smbRandomAccessFile.readFully(buffer);
+
+        assertArrayEquals(Arrays.copyOf(content, buffer.length), buffer);
+        assertEquals(buffer.length, smbRandomAccessFile.getFilePointer());
+    }
+
+    @Test
+    @DisplayName("writeUTF(): an embedded NUL takes two bytes, as DataOutput encodes it")
+    void writeUtfCountsAnEmbeddedNulAsTwoBytes() throws Exception {
+        final SmbRandomAccessFile raf = spy(smbRandomAccessFile);
+        final ByteArrayOutputStream written = new ByteArrayOutputStream();
+        doAnswer(invocation -> {
+            written.write(invocation.<byte[]> getArgument(0), invocation.getArgument(1), invocation.getArgument(2));
+            return null;
+        }).when(raf).write(any(byte[].class), anyInt(), anyInt());
+
+        raf.writeUTF("a\u0000b");
+
+        assertArrayEquals(new byte[] { 0, 4, 'a', (byte) 0xC0, (byte) 0x80, 'b' }, written.toByteArray());
+    }
+
+    @Test
+    @DisplayName("writeUTF(): a string too long for the 16-bit length is refused before anything is written")
+    void writeUtfRefusesAStringLongerThanItsLengthField() throws Exception {
+        final SmbRandomAccessFile raf = spy(smbRandomAccessFile);
+        doNothing().when(raf).write(any(byte[].class), anyInt(), anyInt());
+
+        assertThrows(SmbException.class, () -> raf.writeUTF("a".repeat(65536)));
+
+        verify(raf, never()).write(any(byte[].class), anyInt(), anyInt());
     }
 }

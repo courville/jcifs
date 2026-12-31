@@ -313,6 +313,10 @@ public abstract class Transport implements Runnable, AutoCloseable {
     /** Stops routing replies to a caller that has finished waiting. */
     protected void unregisterResponse(final Request request, final Response response) {
         this.response_map.remove(response.getMid());
+        if (!response.isReceived()) {
+            // the receiver may have looked it up already, and be reading it
+            response.abandon();
+        }
     }
 
     /** Signals completion on the receiver thread, even if the caller has stopped waiting. */
@@ -399,13 +403,18 @@ public abstract class Transport implements Runnable, AutoCloseable {
         while (curResp != null) {
             synchronized (curResp) {
                 if (!curResp.isReceived()) {
+                    // the receiver may have failed to decode the reply before anyone was waiting for it
+                    if (curResp.getException() != null) {
+                        throw new TransportException(this.name + " error reading response to " + curReq, curResp.getException());
+                    }
                     if (timeout > 0) {
                         curResp.wait(timeout);
                         if (!curResp.isReceived() && handleIntermediate(curReq, curResp)) {
                             continue;
                         }
 
-                        if (curResp.isError()) {
+                        // an SMB1 response records the failure without being marked as in error
+                        if (curResp.isError() || curResp.getException() != null) {
                             throw new TransportException(this.name + " error reading response to " + curReq, curResp.getException());
                         }
                         if (isDisconnected() && this.state != 5) {

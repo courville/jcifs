@@ -1,5 +1,7 @@
 package org.codelibs.jcifs.smb.impl;
 
+import java.io.ByteArrayOutputStream;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -504,6 +506,54 @@ public class SmbRandomAccessFileTest {
         assertEquals("abc", raf.readUTF());
     }
 
+    // Serves content through read(byte[], int, int), at most chunk bytes a call, as a server answering short does
+    private SmbRandomAccessFile serving(byte[] content, int chunk) throws CIFSException {
+        SmbRandomAccessFile raf = spy(newInstance("r", false, false, false));
+        AtomicInteger position = new AtomicInteger();
+        doAnswer(inv -> {
+            byte[] b = inv.getArgument(0);
+            int off = inv.getArgument(1);
+            int len = inv.getArgument(2);
+            int n = Math.min(Math.min(len, chunk), content.length - position.get());
+            if (n == 0 && len > 0) {
+                return -1;
+            }
+            System.arraycopy(content, position.getAndAdd(n), b, off, n);
+            return n;
+        }).when(raf).read(any(byte[].class), anyInt(), anyInt());
+        return raf;
+    }
+
+    @Test
+    @DisplayName("typed readers: collect a value that arrives in several short reads")
+    void typedReaders_collectShortReads() throws Exception {
+        byte[] content = { 1, 2, 3, 4, 5, 6, 7, 8 };
+
+        assertEquals((short) 0x0102, serving(content, 1).readShort());
+        assertEquals(0x0102, serving(content, 1).readUnsignedShort());
+        assertEquals((char) 0x0102, serving(content, 1).readChar());
+        assertEquals(0x01020304, serving(content, 1).readInt());
+        assertEquals(0x0102030405060708L, serving(content, 1).readLong());
+        assertEquals(Float.intBitsToFloat(0x01020304), serving(content, 1).readFloat());
+        assertEquals(Double.longBitsToDouble(0x0102030405060708L), serving(content, 1).readDouble());
+        assertEquals("abc", serving(new byte[] { 0, 3, 'a', 'b', 'c' }, 1).readUTF());
+    }
+
+    @Test
+    @DisplayName("typed readers: throw when the file ends inside the value")
+    void typedReaders_throwWhenTheFileEndsInsideTheValue() throws Exception {
+        byte[] content = { 1 };
+
+        assertThrows(SmbEndOfFileException.class, serving(content, 8)::readShort);
+        assertThrows(SmbEndOfFileException.class, serving(content, 8)::readUnsignedShort);
+        assertThrows(SmbEndOfFileException.class, serving(content, 8)::readChar);
+        assertThrows(SmbEndOfFileException.class, serving(content, 8)::readInt);
+        assertThrows(SmbEndOfFileException.class, serving(content, 8)::readLong);
+        assertThrows(SmbEndOfFileException.class, serving(content, 8)::readFloat);
+        assertThrows(SmbEndOfFileException.class, serving(content, 8)::readDouble);
+        assertThrows(SmbEndOfFileException.class, serving(new byte[] { 0, 10, 'a', 'b', 'c' }, 8)::readUTF);
+    }
+
     @Test
     @DisplayName("write(boolean/byte): writes single byte")
     void write_oneByteVariants() throws Exception {
@@ -601,5 +651,31 @@ public class SmbRandomAccessFileTest {
         } catch (Exception e) {
             throw new RuntimeException(e);
         }
+    }
+
+    @Test
+    @DisplayName("writeUTF(): an embedded NUL takes two bytes, as DataOutput encodes it")
+    void writeUtfCountsAnEmbeddedNulAsTwoBytes() throws Exception {
+        final SmbRandomAccessFile raf = spy(newInstance("rw", false, true, false));
+        final ByteArrayOutputStream written = new ByteArrayOutputStream();
+        doAnswer(invocation -> {
+            written.write(invocation.<byte[]> getArgument(0), invocation.getArgument(1), invocation.getArgument(2));
+            return null;
+        }).when(raf).write(any(byte[].class), anyInt(), anyInt());
+
+        raf.writeUTF("a\u0000b");
+
+        assertArrayEquals(new byte[] { 0, 4, 'a', (byte) 0xC0, (byte) 0x80, 'b' }, written.toByteArray());
+    }
+
+    @Test
+    @DisplayName("writeUTF(): a string too long for the 16-bit length is refused before anything is written")
+    void writeUtfRefusesAStringLongerThanItsLengthField() throws Exception {
+        final SmbRandomAccessFile raf = spy(newInstance("rw", false, true, false));
+        doNothing().when(raf).write(any(byte[].class), anyInt(), anyInt());
+
+        assertThrows(SmbException.class, () -> raf.writeUTF("a".repeat(65536)));
+
+        verify(raf, never()).write(any(byte[].class), anyInt(), anyInt());
     }
 }
